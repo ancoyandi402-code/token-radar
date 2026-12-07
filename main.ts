@@ -13,7 +13,9 @@
 // the curve keeps: on this snapshot the growth and age terms fail both tests, so the
 // curve is TVL alone, and the dashboard says so with the numbers. Launch odds are a
 // separate peer-fitted logit — the share of peer protocols with these features that
-// record a token — whose growth and age terms pass both held-out tests. No protocol
+// record a token — on log TVL, growth, log age and the category's fitted token rate
+// (shrunk toward the global rate with a pseudo-count of 10); the prior passes both
+// held-out tests, and the dashboard reports the held-out AUCs with the numbers. No protocol
 // name is ever special-cased: the same functions score every row.
 //
 // The run is deterministic: no clock, no randomness. The bootstrap that gives each
@@ -36,7 +38,7 @@ const SCREENSHOT_CAPS = { max: 4, max_bytes: 524_288 };
 const IMAGE_NAME = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3';
 
 /** How many pre-token protocols below the watchlist floor the early radar carries, by TVL. */
 export const EARLY_ROWS = 160;
@@ -475,9 +477,40 @@ export function curveValue(curve: SizeCurve, tvl: number): number {
   return Math.max(1, Math.round(10 ** (curve.intercept + curve.slope * Math.log10(Math.max(1, tvl)))));
 }
 
-/** Logit features for launch odds: [1, log10 TVL, growth, log1p age]. */
-function oddsFeatures(p: SnapshotProtocol, asOf: string): number[] {
-  return [1, Math.log10(Math.max(1, p.tvl_usd)), growthPct(p) / 100, Math.log1p(ageDays(asOf, p.listed_at) ?? 365)];
+/** The category base rates a launch-odds fit is built from: the global token share
+ * and, per category, how many peers record a token out of how many. */
+export interface OddsContext {
+  global: number;
+  byCat: Map<string, { tokens: number; n: number }>;
+}
+
+/** Build the odds context from training rows only: each category's token count and size. */
+export function buildOddsContext(rows: SnapshotProtocol[]): OddsContext {
+  const byCat = new Map<string, { tokens: number; n: number }>();
+  let tokens = 0;
+  for (const p of rows) {
+    const cat = p.category ?? '(null)';
+    const c = byCat.get(cat) ?? { tokens: 0, n: 0 };
+    c.n++;
+    if (!isPreToken(p)) {
+      c.tokens++;
+      tokens++;
+    }
+    byCat.set(cat, c);
+  }
+  return { global: rows.length === 0 ? 0 : tokens / rows.length, byCat };
+}
+
+/** A category's token rate, shrunk toward the global rate with a pseudo-count of 10. */
+export function categoryPrior(p: SnapshotProtocol, ctx: OddsContext): number {
+  const c = ctx.byCat.get(p.category ?? '(null)');
+  if (c === undefined) return ctx.global;
+  return (c.tokens + 10 * ctx.global) / (c.n + 10);
+}
+
+/** Logit features for launch odds: [1, log10 TVL, growth, log1p age, category prior]. */
+function oddsFeatures(p: SnapshotProtocol, asOf: string, ctx: OddsContext): number[] {
+  return [1, Math.log10(Math.max(1, p.tvl_usd)), growthPct(p) / 100, Math.log1p(ageDays(asOf, p.listed_at) ?? 365), categoryPrior(p, ctx)];
 }
 
 /** The peer-fitted launch odds and the evidence behind them. */
@@ -487,28 +520,25 @@ export interface LaunchOdds {
   brier_cv5: number;
   brier_split: number;
   auc: number;
+  auc_cv5: number;
+  auc_split: number;
 }
 
 /** Brier score of a logit on rows (lower is better; 0.25 is the no-skill line here). */
-function brier(beta: number[], rows: SnapshotProtocol[], asOf: string): number {
+function brier(beta: number[], rows: SnapshotProtocol[], asOf: string, ctx: OddsContext): number {
   let s = 0;
   for (const p of rows) {
-    const z = oddsFeatures(p, asOf).reduce((t, v, j) => t + v * beta[j]!, 0);
+    const z = oddsFeatures(p, asOf, ctx).reduce((t, v, j) => t + v * beta[j]!, 0);
     const y = isPreToken(p) ? 0 : 1;
     s += (sigmoid(z) - y) ** 2;
   }
   return s / rows.length;
 }
 
-/** Area under the ROC curve of a logit on rows. */
-function auc(beta: number[], rows: SnapshotProtocol[], asOf: string): number {
-  const pos: number[] = [];
-  const neg: number[] = [];
-  for (const p of rows) {
-    const z = oddsFeatures(p, asOf).reduce((t, v, j) => t + v * beta[j]!, 0);
-    if (isPreToken(p)) neg.push(sigmoid(z));
-    else pos.push(sigmoid(z));
-  }
+/** Area under the ROC curve from scored (probability, label) pairs. */
+function aucScores(pairs: { p: number; y: number }[]): number {
+  const pos = pairs.filter((q) => q.y === 1).map((q) => q.p);
+  const neg = pairs.filter((q) => q.y === 0).map((q) => q.p);
   let wins = 0;
   let total = 0;
   for (const pv of pos) {
@@ -520,6 +550,15 @@ function auc(beta: number[], rows: SnapshotProtocol[], asOf: string): number {
   return total === 0 ? 0.5 : wins / total;
 }
 
+/** Area under the ROC curve of a logit on rows. */
+function auc(beta: number[], rows: SnapshotProtocol[], asOf: string, ctx: OddsContext): number {
+  const pairs = rows.map((p) => {
+    const z = oddsFeatures(p, asOf, ctx).reduce((t, v, j) => t + v * beta[j]!, 0);
+    return { p: sigmoid(z), y: isPreToken(p) ? 0 : 1 };
+  });
+  return aucScores(pairs);
+}
+
 /**
  * Fit the launch odds: a logit on every protocol with a positive TVL, labelled by
  * whether it records a token. The odds are the share of peer protocols with these
@@ -528,35 +567,42 @@ function auc(beta: number[], rows: SnapshotProtocol[], asOf: string): number {
  */
 export function fitLaunchOdds(snapshot: Snapshot): LaunchOdds {
   const rows = snapshot.protocols.filter((p) => p.tvl_usd > 0).sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
-  const beta = logitFit(rows.map((p) => oddsFeatures(p, snapshot.as_of)), rows.map((p) => (isPreToken(p) ? 0 : 1)));
+  const ctx = buildOddsContext(rows);
+  const beta = logitFit(rows.map((p) => oddsFeatures(p, snapshot.as_of, ctx)), rows.map((p) => (isPreToken(p) ? 0 : 1)));
   let sq5 = 0;
   let n5 = 0;
+  const oof: { p: number; y: number }[] = [];
   for (let fold = 0; fold < 5; fold++) {
     const train = rows.filter((_, i) => i % 5 !== fold);
     const test = rows.filter((_, i) => i % 5 === fold);
-    const b = logitFit(train.map((p) => oddsFeatures(p, snapshot.as_of)), train.map((p) => (isPreToken(p) ? 0 : 1)));
+    const foldCtx = buildOddsContext(train);
+    const b = logitFit(train.map((p) => oddsFeatures(p, snapshot.as_of, foldCtx)), train.map((p) => (isPreToken(p) ? 0 : 1)));
     for (const p of test) {
-      const z = oddsFeatures(p, snapshot.as_of).reduce((t, v, j) => t + v * b[j]!, 0);
+      const z = oddsFeatures(p, snapshot.as_of, foldCtx).reduce((t, v, j) => t + v * b[j]!, 0);
       const y = isPreToken(p) ? 0 : 1;
       sq5 += (sigmoid(z) - y) ** 2;
       n5++;
+      oof.push({ p: sigmoid(z), y });
     }
   }
   const dated = rows.filter((p) => p.listed_at !== null).sort((a, b) => (a.listed_at! < b.listed_at! ? -1 : a.listed_at! > b.listed_at! ? 1 : 0));
   const half = dated.length >> 1;
-  const splitBeta = logitFit(dated.slice(0, half).map((p) => oddsFeatures(p, snapshot.as_of)), dated.slice(0, half).map((p) => (isPreToken(p) ? 0 : 1)));
+  const splitCtx = buildOddsContext(dated.slice(0, half));
+  const splitBeta = logitFit(dated.slice(0, half).map((p) => oddsFeatures(p, snapshot.as_of, splitCtx)), dated.slice(0, half).map((p) => (isPreToken(p) ? 0 : 1)));
   return {
     coef: beta,
-    brier_in: brier(beta, rows, snapshot.as_of),
+    brier_in: brier(beta, rows, snapshot.as_of, ctx),
     brier_cv5: sq5 / n5,
-    brier_split: brier(splitBeta, dated.slice(half), snapshot.as_of),
-    auc: auc(beta, rows, snapshot.as_of),
+    brier_split: brier(splitBeta, dated.slice(half), snapshot.as_of, splitCtx),
+    auc: auc(beta, rows, snapshot.as_of, ctx),
+    auc_cv5: aucScores(oof),
+    auc_split: auc(splitBeta, dated.slice(half), snapshot.as_of, splitCtx),
   };
 }
 
 /** A protocol's launch odds under the fitted logit. */
-export function launchOddsOf(odds: LaunchOdds, p: SnapshotProtocol, asOf: string): number {
-  const z = oddsFeatures(p, asOf).reduce((t, v, j) => t + v * odds.coef[j]!, 0);
+export function launchOddsOf(odds: LaunchOdds, p: SnapshotProtocol, asOf: string, ctx: OddsContext): number {
+  const z = oddsFeatures(p, asOf, ctx).reduce((t, v, j) => t + v * odds.coef[j]!, 0);
   return sigmoid(z);
 }
 
@@ -821,7 +867,7 @@ export interface RadarData {
 }
 
 /** The protocols the board ranks, strongest first, with ranks 1..n and bootstrap intervals. */
-export function buildBoard(snapshot: Snapshot, curve: SizeCurve, odds: LaunchOdds): BoardRow[] {
+export function buildBoard(snapshot: Snapshot, curve: SizeCurve, odds: LaunchOdds, oddsCtx: OddsContext): BoardRow[] {
   const index = new Map(snapshot.protocols.map((p) => [p.slug, p]));
   const chosen = new Map<string, SnapshotProtocol>();
   // The watchlist is the floor: every slug it names, even one the snapshot no longer carries.
@@ -842,7 +888,7 @@ export function buildBoard(snapshot: Snapshot, curve: SizeCurve, odds: LaunchOdd
   const scored = [...chosen.values()].map((p) => {
     const age = ageDays(snapshot.as_of, p.listed_at);
     const implied = curveValue(curve, p.tvl_usd);
-    const launch = launchOddsOf(odds, p, snapshot.as_of);
+    const launch = launchOddsOf(odds, p, snapshot.as_of, oddsCtx);
     const econ = farmEconomics(p, age, implied, launch);
     const bootValues = refits.map((r) => Math.max(1, Math.round(10 ** (r.intercept + r.slope * Math.log10(Math.max(1, p.tvl_usd))))));
     bootValues.sort((a, b) => a - b);
@@ -945,7 +991,8 @@ export function radarRow(row: BoardRow): RadarRow {
 export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: RadarData } {
   const curve = fitSizeCurve(snapshot);
   const odds = fitLaunchOdds(snapshot);
-  const board = buildBoard(snapshot, curve, odds);
+  const oddsCtx = buildOddsContext(snapshot.protocols.filter((p) => p.tvl_usd > 0));
+  const board = buildBoard(snapshot, curve, odds, oddsCtx);
   const live = liveRows(snapshot);
   const early = board.filter((r) => !snapshot.watchlist.includes(r.slug)).length;
   const fitSet = curveFitSet(snapshot.protocols);
@@ -1077,6 +1124,6 @@ writeFileSync(join(out, 'dossier.json'), buildDossier(out, { text_max_bytes: TEX
 process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside)\n` +
     `token radar: curve log10(mcap) = ${radar.curve.intercept.toFixed(4)} + ${radar.curve.slope.toFixed(4)} x log10(TVL) on ${radar.curve.fit_n} protocols, in-RMSE ${radar.curve.rmse_in.toFixed(3)}, CV5 ${radar.curve.rmse_cv5.toFixed(3)}, time-split ${radar.curve.rmse_split.toFixed(3)}\n` +
-    `token radar: launch odds logit Brier in ${radar.odds.brier_in.toFixed(4)}, CV5 ${radar.odds.brier_cv5.toFixed(4)}, time-split ${radar.odds.brier_split.toFixed(4)}, AUC ${radar.odds.auc.toFixed(3)}\n` +
+    `token radar: launch odds logit Brier in ${radar.odds.brier_in.toFixed(4)}, CV5 ${radar.odds.brier_cv5.toFixed(4)}, time-split ${radar.odds.brier_split.toFixed(4)}, AUC ${radar.odds.auc.toFixed(3)} (CV5 ${radar.odds.auc_cv5.toFixed(3)}, split ${radar.odds.auc_split.toFixed(3)})\n` +
     `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')}, ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n`,
 );

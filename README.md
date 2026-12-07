@@ -28,9 +28,12 @@ Every term is kept only when it passes two held-out tests. Growth and age terms
 were fitted and **dropped**: neither beat the TVL-only model on both the 5-fold
 and the time-split test, so they do not move the multiple. They drive the
 launch odds instead — a separate logit on all 758 protocols, P(records a token)
-from log TVL, growth and log age (Brier 0.231 in-sample, 0.236 5-fold, 0.278
-time-split, AUC 0.64). The odds are the share of peer protocols with these
-features that record a token.
+from log TVL, growth, log age and the category's fitted token rate — the share
+of protocols in the category that record a token, shrunk toward the overall
+rate with a pseudo-count of 10 (Brier 0.194 in-sample, 0.213 5-fold, 0.258
+time-split, AUC 0.77 in-sample, 0.72 5-fold, 0.62 time-split). The odds are
+the share of peer protocols with these features that record a token. The
+model is weakest on the time split: it degrades on newer-listed protocols.
 
 Each row also carries a 90% value interval and a rank range from 200 bootstrap
 refits of the curve on a fixed seed, and costed farm economics: gas, hold time,
