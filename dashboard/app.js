@@ -191,7 +191,7 @@
         el('li', { html: 'Watchlist covered <b>' + g.watchlist_covered + ' / ' + g.watchlist_size + '</b>; all <b>' + g.protocols_total + '</b> protocols accounted for (' + g.ranked + ' ranked, ' + g.live_shown + ' live shown, ' + g.set_aside + ' set aside as token-bearing, wrapped, staked, bridged or exchange products).' }),
         el('li', { html: 'Size curve fitted on <b>' + c.fit_n + '</b> token protocols (Huber log-log, in-RMSE <b>' + c.rmse_in.toFixed(3) + '</b>, 5-fold <b>' + c.rmse_cv5.toFixed(3) + '</b>, time-split <b>' + c.rmse_split.toFixed(3) + '</b> in log10 dollars).' }),
         el('li', { html: 'Growth and age terms <b>dropped</b> from the curve: neither beat the TVL-only model on both held-out tests (see the model panel). They drive the launch odds instead.' }),
-        el('li', { html: 'Launch odds logit: Brier <b>' + o.brier_in.toFixed(3) + '</b> in-sample, <b>' + o.brier_cv5.toFixed(3) + '</b> 5-fold, <b>' + o.brier_split.toFixed(3) + '</b> time-split, AUC <b>' + o.auc.toFixed(2) + '</b>.' }),
+        el('li', { html: 'Launch odds logit: Brier <b>' + o.brier_in.toFixed(3) + '</b> in-sample, <b>' + o.brier_cv5.toFixed(3) + '</b> 5-fold, <b>' + o.brier_split.toFixed(3) + '</b> time-split, AUC <b>' + o.auc.toFixed(2) + '</b> in-sample, <b>' + o.auc_cv5.toFixed(2) + '</b> 5-fold, <b>' + o.auc_split.toFixed(2) + '</b> time-split.' }),
         el('li', { html: 'Value intervals and rank ranges come from <b>200</b> bootstrap refits of the curve on a fixed seed.' }),
         el('li', { html: g.deterministic }),
         el('li', { html: g.hardcoded_names }),
@@ -348,7 +348,7 @@
         )),
         el('tbody', null, rows)
       ),
-      el('p', { class: 'sub', text: 'Launch odds are a separate logit on all ' + DATA.integrity.protocols_total + ' protocols: P(records a token) from log TVL, growth and log age. Brier ' + o.brier_in.toFixed(3) + ' in-sample, ' + o.brier_cv5.toFixed(3) + ' on 5-fold cross-validation, ' + o.brier_split.toFixed(3) + ' on the time split, AUC ' + o.auc.toFixed(2) + '. The odds are the share of peer protocols with these features that record a token — the closest the snapshot comes to saying how likely a launch is.' })
+      el('p', { class: 'sub', text: 'Launch odds are a separate logit on all ' + DATA.integrity.protocols_total + ' protocols: P(records a token) from log TVL, growth, log age, and the category\'s fitted token rate — the share of protocols in the category that record a token, shrunk toward the overall rate with a pseudo-count of 10. Brier ' + o.brier_in.toFixed(3) + ' in-sample, ' + o.brier_cv5.toFixed(3) + ' on 5-fold cross-validation, ' + o.brier_split.toFixed(3) + ' on the time split, AUC ' + o.auc.toFixed(2) + ' in-sample, ' + o.auc_cv5.toFixed(2) + ' 5-fold, ' + o.auc_split.toFixed(2) + ' time-split. The odds are the share of peer protocols with these features that record a token — the closest the snapshot comes to saying how likely a launch is. The model is weakest on the time split: it degrades on newer-listed protocols.' })
     );
   }
 
